@@ -229,7 +229,7 @@ final class AuthorBrowser: NSObject, ObservableObject, WKNavigationDelegate, WKU
     private func shrinkToFit() async {
         let measuredURL = webView.url
         let measuredZoom = Double(zoomPercent) / 100
-        let metrics = try? await webView.evaluateJavaScript("""
+        let availableScale = try? await webView.evaluateJavaScript("""
             (() => {
                 const root = document.scrollingElement;
                 if (!root || !root.clientWidth || !root.clientHeight) return 1;
@@ -335,14 +335,12 @@ final class AuthorBrowser: NSObject, ObservableObject, WKNavigationDelegate, WKU
                     html.style.setProperty('overflow', 'clip', 'important');
                     window.scrollTo(0, 0);
                 }
-                return [Math.min(root.clientWidth / Math.max(1, width), root.clientHeight / Math.max(1, height), 1),
-                        root.clientWidth, root.clientHeight, width, height, expandedPanes.size,
-                        Number(location.pathname.startsWith('/main/writer') &&
-                               !location.pathname.startsWith('/main/writer/login'))];
+                return Math.min(root.clientWidth / Math.max(1, width),
+                                root.clientHeight / Math.max(1, height), 1);
             })()
-            """) as? [Double]
+            """) as? Double
         guard fitsPage, !Task.isCancelled, measuredURL == webView.url,
-              Int((measuredZoom * 100).rounded()) == zoomPercent, let metrics, let ratio = metrics.first,
+              Int((measuredZoom * 100).rounded()) == zoomPercent, let ratio = availableScale,
               ratio.isFinite else { return }
         guard ratio < 0.995 else { return }
         let target = max(0.05, floor(measuredZoom * ratio * 97) / 100)
