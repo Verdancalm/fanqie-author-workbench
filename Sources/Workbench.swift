@@ -27,6 +27,7 @@ final class AuthorBrowser: NSObject, ObservableObject, WKNavigationDelegate, WKU
     @Published var loading = false
     @Published var canGoBack = false
     @Published var errorMessage: String?
+    @Published private(set) var inlinePage: WKWebView?
     @Published private(set) var fitsPage = false
     @Published private(set) var zoomPercent = 90
     private let zoomPreferenceKey: String
@@ -167,12 +168,13 @@ final class AuthorBrowser: NSObject, ObservableObject, WKNavigationDelegate, WKU
         fitsPage = false
         zoomPercent = percent
         UserDefaults.standard.set(percent, forKey: zoomPreferenceKey)
-        applyManualZoom()
+        applyManualZoom(to: webView)
+        if let inlinePage { applyManualZoom(to: inlinePage) }
     }
 
-    private func applyManualZoom() {
+    private func applyManualZoom(to target: WKWebView) {
         guard !fitsPage else { return }
-        webView.evaluateJavaScript("""
+        target.evaluateJavaScript("""
             (() => {
                 for (const [node, properties] of window.__authorFitPanes || []) {
                     for (const [name, value, priority] of properties) {
@@ -207,13 +209,13 @@ final class AuthorBrowser: NSObject, ObservableObject, WKNavigationDelegate, WKU
     }
 
     func fitPage(in size: CGSize) async {
-        guard fitsPage, size.width > 0, size.height > 0 else { return }
+        guard fitsPage, inlinePage == nil, size.width > 0, size.height > 0 else { return }
         if layoutSize != size {
             layoutSize = size
             setZoom(1)
         }
 
-        while !Task.isCancelled && fitsPage {
+        while !Task.isCancelled && fitsPage && inlinePage == nil {
             if !webView.isLoading {
                 await shrinkToFit()
             }
@@ -339,7 +341,7 @@ final class AuthorBrowser: NSObject, ObservableObject, WKNavigationDelegate, WKU
                                 root.clientHeight / Math.max(1, height), 1);
             })()
             """) as? Double
-        guard fitsPage, !Task.isCancelled, measuredURL == webView.url,
+        guard fitsPage, inlinePage == nil, !Task.isCancelled, measuredURL == webView.url,
               Int((measuredZoom * 100).rounded()) == zoomPercent, let ratio = availableScale,
               ratio.isFinite else { return }
         guard ratio < 0.995 else { return }
@@ -373,17 +375,38 @@ final class AuthorBrowser: NSObject, ObservableObject, WKNavigationDelegate, WKU
     }
 
     func goHome() {
+        dismissInlinePage()
         errorMessage = nil
         webView.load(URLRequest(url: authorURL))
     }
 
     func reload() {
         errorMessage = nil
-        if webView.url != nil {
+        if let inlinePage {
+            inlinePage.reload()
+        } else if webView.url != nil {
             webView.reload()
         } else {
             goHome()
         }
+    }
+
+    func goBack() {
+        if inlinePage != nil {
+            dismissInlinePage()
+        } else {
+            webView.goBack()
+        }
+    }
+
+    private func dismissInlinePage() {
+        guard let inlinePage else { return }
+        inlinePage.stopLoading()
+        inlinePage.navigationDelegate = nil
+        inlinePage.uiDelegate = nil
+        self.inlinePage = nil
+        errorMessage = nil
+        updateNavigation()
     }
 
     func webView(_ webView: WKWebView, decidePolicyFor action: WKNavigationAction,
@@ -396,12 +419,20 @@ final class AuthorBrowser: NSObject, ObservableObject, WKNavigationDelegate, WKU
         if webView === self.webView {
             errorMessage = nil
             if fitsPage { setZoom(1) }
+        } else if webView === inlinePage {
+            loading = true
+            errorMessage = nil
         }
     }
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        if webView === inlinePage {
+            loading = false
+            applyManualZoom(to: webView)
+            return
+        }
         guard webView === self.webView else { return }
-        applyManualZoom()
+        applyManualZoom(to: webView)
         onNavigationFinished?()
     }
 
@@ -415,13 +446,17 @@ final class AuthorBrowser: NSObject, ObservableObject, WKNavigationDelegate, WKU
     }
 
     func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
-        if webView === self.webView { errorMessage = "网页已停止运行，请重新载入。" }
+        if webView === self.webView || webView === inlinePage {
+            loading = false
+            errorMessage = "网页已停止运行，请重新载入。"
+        }
     }
 
     private func reportFailure(_ error: Error, in view: WKWebView) {
         let failure = error as NSError
         if failure.domain == NSURLErrorDomain && failure.code == NSURLErrorCancelled { return }
-        if view === webView {
+        if view === webView || view === inlinePage {
+            loading = false
             errorMessage = failure.localizedDescription
         } else if let popup {
             let alert = NSAlert()
@@ -433,12 +468,21 @@ final class AuthorBrowser: NSObject, ObservableObject, WKNavigationDelegate, WKU
 
     func webView(_ webView: WKWebView, createWebViewWith configuration: WKWebViewConfiguration,
                  for navigationAction: WKNavigationAction, windowFeatures: WKWindowFeatures) -> WKWebView? {
-        guard let hostWindow = self.webView.window,
+        guard let hostWindow = webView.window,
               popup == nil,
               configuration.websiteDataStore.identifier == store.identifier else { return nil }
         let child = WKWebView(frame: .zero, configuration: configuration)
         child.navigationDelegate = self
         child.uiDelegate = self
+
+        if webView === self.webView,
+           opensInsideWorkbench(from: webView.url, to: navigationAction.request.url) {
+            guard inlinePage == nil else { return nil }
+            // Return the WebKit-created child so the editor retains window.opener.
+            inlinePage = child
+            return child
+        }
+
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 860, height: 620),
                               styleMask: [.titled, .resizable], backing: .buffered, defer: false)
         window.title = accountName
@@ -450,8 +494,21 @@ final class AuthorBrowser: NSObject, ObservableObject, WKNavigationDelegate, WKU
         return child
     }
 
+    private func opensInsideWorkbench(from source: URL?, to destination: URL?) -> Bool {
+        guard let source, source.host == authorURL.host,
+              source.path.hasPrefix("/main/writer"),
+              !source.path.hasPrefix("/main/writer/login") else { return false }
+        guard let destination else { return true }
+        if destination.absoluteString == "about:blank" { return true }
+        return destination.scheme == "https" && destination.host == authorURL.host
+    }
+
     func webViewDidClose(_ webView: WKWebView) {
-        if webView !== self.webView { closePopup() }
+        if webView === inlinePage {
+            dismissInlinePage()
+        } else if webView !== self.webView {
+            closePopup()
+        }
     }
 
     private func closePopup() {
@@ -733,11 +790,12 @@ struct BrowserPanel: View {
                 if browser.loading {
                     ProgressView().controlSize(.small).accessibilityLabel("正在加载")
                 }
-                Button { browser.webView.goBack() } label: {
-                    Label("后退", systemImage: "chevron.left").labelStyle(.iconOnly)
+                Button { browser.goBack() } label: {
+                    Label(browser.inlinePage == nil ? "后退" : "返回上一页",
+                          systemImage: "chevron.left").labelStyle(.iconOnly)
                 }
-                .disabled(!browser.canGoBack)
-                .help("后退")
+                .disabled(browser.inlinePage == nil && !browser.canGoBack)
+                .help(browser.inlinePage == nil ? "后退" : "返回上一页")
                 Button { browser.reload() } label: {
                     Label("刷新", systemImage: "arrow.clockwise").labelStyle(.iconOnly)
                 }
@@ -764,9 +822,17 @@ struct BrowserPanel: View {
             ZStack {
                 GeometryReader { geometry in
                     WebSurface(webView: browser.webView)
-                        .task(id: FitLayout(size: geometry.size, enabled: browser.fitsPage)) {
+                        .allowsHitTesting(browser.inlinePage == nil)
+                        .accessibilityHidden(browser.inlinePage != nil)
+                        .task(id: FitLayout(size: geometry.size,
+                                            enabled: browser.fitsPage && browser.inlinePage == nil)) {
                             await browser.fitPage(in: geometry.size)
                         }
+                }
+                if let inlinePage = browser.inlinePage {
+                    WebSurface(webView: inlinePage)
+                        .id(ObjectIdentifier(inlinePage))
+                        .background(.background)
                 }
                 if let error = browser.errorMessage {
                     ContentUnavailableView {
