@@ -21,18 +21,18 @@ private struct AccountState: Codable {
 final class AuthorBrowser: NSObject, ObservableObject, WKNavigationDelegate, WKUIDelegate {
     let webView: WKWebView
     let store: WKWebsiteDataStore
-    var accountName: String
     var onNavigationFinished: (() -> Void)?
     @Published var location = authorURL.host ?? ""
     @Published var loading = false
     @Published var canGoBack = false
     @Published var errorMessage: String?
-    @Published private(set) var inlinePage: WKWebView?
+    @Published private var inlinePages = [WKWebView]()
+    var inlinePage: WKWebView? { inlinePages.last }
+    private var visibleWebView: WKWebView { inlinePage ?? webView }
     @Published private(set) var fitsPage = false
     @Published private(set) var zoomPercent = 90
     private let zoomPreferenceKey: String
     private var layoutSize: CGSize = .zero
-    private var popup: NSWindow?
     private var observations = [NSKeyValueObservation]()
 
     private static let authorLayoutScript = """
@@ -114,7 +114,6 @@ final class AuthorBrowser: NSObject, ObservableObject, WKNavigationDelegate, WKU
         """
 
     init(account: AuthorAccount) {
-        accountName = account.name
         zoomPreferenceKey = "authorZoom.\(account.id.uuidString)"
         if let savedZoom = UserDefaults.standard.object(forKey: zoomPreferenceKey) as? Int {
             switch savedZoom {
@@ -151,9 +150,9 @@ final class AuthorBrowser: NSObject, ObservableObject, WKNavigationDelegate, WKU
     }
 
     private func updateNavigation() {
-        location = webView.url?.host ?? authorURL.host ?? ""
-        loading = webView.isLoading
-        canGoBack = webView.canGoBack
+        location = visibleWebView.url?.host ?? authorURL.host ?? ""
+        loading = visibleWebView.isLoading
+        canGoBack = visibleWebView.canGoBack
     }
 
     func enableAutomaticFit() {
@@ -169,7 +168,7 @@ final class AuthorBrowser: NSObject, ObservableObject, WKNavigationDelegate, WKU
         zoomPercent = percent
         UserDefaults.standard.set(percent, forKey: zoomPreferenceKey)
         applyManualZoom(to: webView)
-        if let inlinePage { applyManualZoom(to: inlinePage) }
+        for page in inlinePages { applyManualZoom(to: page) }
     }
 
     private func applyManualZoom(to target: WKWebView) {
@@ -375,7 +374,7 @@ final class AuthorBrowser: NSObject, ObservableObject, WKNavigationDelegate, WKU
     }
 
     func goHome() {
-        dismissInlinePage()
+        dismissAllInlinePages()
         errorMessage = nil
         webView.load(URLRequest(url: authorURL))
     }
@@ -392,47 +391,58 @@ final class AuthorBrowser: NSObject, ObservableObject, WKNavigationDelegate, WKU
     }
 
     func goBack() {
-        if inlinePage != nil {
-            dismissInlinePage()
+        if let inlinePage {
+            removeInlinePage(inlinePage)
         } else {
             webView.goBack()
         }
     }
 
-    private func dismissInlinePage() {
-        guard let inlinePage else { return }
-        inlinePage.stopLoading()
-        inlinePage.navigationDelegate = nil
-        inlinePage.uiDelegate = nil
-        self.inlinePage = nil
-        errorMessage = nil
+    func dismissAllInlinePages() {
+        for page in inlinePages { detachInlinePage(page) }
+        inlinePages.removeAll()
         updateNavigation()
+    }
+
+    private func removeInlinePage(_ page: WKWebView) {
+        guard let index = inlinePages.firstIndex(where: { $0 === page }) else { return }
+        let wasVisible = page === inlinePage
+        detachInlinePage(page)
+        inlinePages.remove(at: index)
+        if wasVisible {
+            errorMessage = nil
+            updateNavigation()
+        }
+    }
+
+    private func detachInlinePage(_ page: WKWebView) {
+        page.navigationDelegate = nil
+        page.uiDelegate = nil
+        page.stopLoading()
+    }
+
+    private func canLoad(_ url: URL?) -> Bool {
+        guard let scheme = url?.scheme?.lowercased() else { return false }
+        return scheme == "https" || scheme == "about" || scheme == "blob"
     }
 
     func webView(_ webView: WKWebView, decidePolicyFor action: WKNavigationAction,
                  decisionHandler: @escaping @MainActor @Sendable (WKNavigationActionPolicy) -> Void) {
-        let scheme = action.request.url?.scheme?.lowercased()
-        decisionHandler(scheme == "https" || scheme == "about" || scheme == "blob" ? .allow : .cancel)
+        decisionHandler(canLoad(action.request.url) ? .allow : .cancel)
     }
 
     func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
-        if webView === self.webView {
-            errorMessage = nil
-            if fitsPage { setZoom(1) }
-        } else if webView === inlinePage {
+        if webView === self.webView && fitsPage { setZoom(1) }
+        if webView === visibleWebView {
             loading = true
             errorMessage = nil
         }
     }
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
-        if webView === inlinePage {
-            loading = false
-            applyManualZoom(to: webView)
-            return
-        }
-        guard webView === self.webView else { return }
+        if webView === visibleWebView { updateNavigation() }
         applyManualZoom(to: webView)
+        guard webView === self.webView else { return }
         onNavigationFinished?()
     }
 
@@ -446,7 +456,7 @@ final class AuthorBrowser: NSObject, ObservableObject, WKNavigationDelegate, WKU
     }
 
     func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
-        if webView === self.webView || webView === inlinePage {
+        if webView === visibleWebView {
             loading = false
             errorMessage = "网页已停止运行，请重新载入。"
         }
@@ -455,65 +465,31 @@ final class AuthorBrowser: NSObject, ObservableObject, WKNavigationDelegate, WKU
     private func reportFailure(_ error: Error, in view: WKWebView) {
         let failure = error as NSError
         if failure.domain == NSURLErrorDomain && failure.code == NSURLErrorCancelled { return }
-        if view === webView || view === inlinePage {
+        if view === visibleWebView {
             loading = false
             errorMessage = failure.localizedDescription
-        } else if let popup {
-            let alert = NSAlert()
-            alert.messageText = "无法打开网页"
-            alert.informativeText = failure.localizedDescription
-            alert.beginSheetModal(for: popup)
         }
     }
 
     func webView(_ webView: WKWebView, createWebViewWith configuration: WKWebViewConfiguration,
                  for navigationAction: WKNavigationAction, windowFeatures: WKWindowFeatures) -> WKWebView? {
-        guard let hostWindow = webView.window,
-              popup == nil,
-              configuration.websiteDataStore.identifier == store.identifier else { return nil }
+        guard webView === visibleWebView, webView.window != nil,
+              configuration.websiteDataStore.identifier == store.identifier,
+              navigationAction.request.url == nil || canLoad(navigationAction.request.url)
+        else { return nil }
+
+        // Returning a child created with this configuration preserves window.opener.
         let child = WKWebView(frame: .zero, configuration: configuration)
         child.navigationDelegate = self
         child.uiDelegate = self
-
-        if webView === self.webView,
-           opensInsideWorkbench(from: webView.url, to: navigationAction.request.url) {
-            guard inlinePage == nil else { return nil }
-            // Return the WebKit-created child so the editor retains window.opener.
-            inlinePage = child
-            return child
-        }
-
-        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 860, height: 620),
-                              styleMask: [.titled, .resizable], backing: .buffered, defer: false)
-        window.title = accountName
-        window.contentView = NSHostingView(rootView: PopupView(webView: child, close: { [weak self] in
-            self?.closePopup()
-        }))
-        popup = window
-        hostWindow.beginSheet(window) { [weak self] _ in self?.popup = nil }
+        inlinePages.append(child)
+        errorMessage = nil
+        loading = true
         return child
     }
 
-    private func opensInsideWorkbench(from source: URL?, to destination: URL?) -> Bool {
-        guard let source, source.host == authorURL.host,
-              source.path.hasPrefix("/main/writer"),
-              !source.path.hasPrefix("/main/writer/login") else { return false }
-        guard let destination else { return true }
-        if destination.absoluteString == "about:blank" { return true }
-        return destination.scheme == "https" && destination.host == authorURL.host
-    }
-
     func webViewDidClose(_ webView: WKWebView) {
-        if webView === inlinePage {
-            dismissInlinePage()
-        } else if webView !== self.webView {
-            closePopup()
-        }
-    }
-
-    private func closePopup() {
-        guard let popup else { return }
-        popup.sheetParent?.endSheet(popup)
+        removeInlinePage(webView)
     }
 }
 
@@ -633,7 +609,6 @@ final class AccountBook: ObservableObject {
     func rename(_ id: UUID, to name: String) {
         guard let index = accounts.firstIndex(where: { $0.id == id }) else { return }
         accounts[index].name = name
-        browsers[id]?.accountName = name
         save()
     }
 
@@ -654,6 +629,7 @@ final class AccountBook: ObservableObject {
         avatarSources.removeValue(forKey: id)
         let browser = browsers.removeValue(forKey: id)
         browser?.onNavigationFinished = nil
+        browser?.dismissAllInlinePages()
         browser?.webView.stopLoading()
         browser?.webView.loadHTMLString("", baseURL: nil)
 
@@ -693,23 +669,6 @@ struct WebSurface: NSViewRepresentable {
     func updateNSView(_ view: NSView, context: Context) {}
     static func dismantleNSView(_ view: NSView, coordinator: ()) {
         view.subviews.forEach { $0.removeFromSuperview() }
-    }
-}
-
-private struct PopupView: View {
-    let webView: WKWebView
-    let close: () -> Void
-    var body: some View {
-        VStack(spacing: 0) {
-            HStack {
-                Spacer()
-                Button("关闭", action: close).keyboardShortcut(.cancelAction)
-            }
-            .padding(10)
-            Divider()
-            WebSurface(webView: webView)
-        }
-        .frame(minWidth: 620, minHeight: 440)
     }
 }
 
