@@ -471,6 +471,30 @@ final class AuthorBrowser: NSObject, ObservableObject, WKNavigationDelegate, WKU
         }
     }
 
+    func webView(_ webView: WKWebView, runOpenPanelWith parameters: WKOpenPanelParameters,
+                 initiatedByFrame frame: WKFrameInfo,
+                 completionHandler: @escaping @MainActor @Sendable ([URL]?) -> Void) {
+        guard webView === visibleWebView, let window = webView.window,
+              window.attachedSheet == nil else {
+            completionHandler(nil)
+            return
+        }
+
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = !parameters.allowsDirectories
+        panel.canChooseDirectories = parameters.allowsDirectories
+        panel.allowsMultipleSelection = parameters.allowsMultipleSelection
+        panel.canCreateDirectories = false
+        panel.beginSheetModal(for: window) { [weak self, weak webView, weak window] response in
+            guard response == .OK, let self, let webView, let window,
+                  webView === self.visibleWebView, webView.window === window else {
+                completionHandler(nil)
+                return
+            }
+            completionHandler(panel.urls)
+        }
+    }
+
     func webView(_ webView: WKWebView, createWebViewWith configuration: WKWebViewConfiguration,
                  for navigationAction: WKNavigationAction, windowFeatures: WKWindowFeatures) -> WKWebView? {
         guard webView === visibleWebView, webView.window != nil,
